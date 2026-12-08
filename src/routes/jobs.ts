@@ -1,28 +1,122 @@
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { prisma } from "../db";
-import { requireAuth, requireRole } from "../middleware/auth";
+import { requireAuth, requireRole, type Role } from "../middleware/auth";
+import { FRONT, STORE, MECHANIC_STATUSES, can } from "../rbac";
 
 const router = Router();
 router.use(requireAuth);
 
-// Open a job card
-router.post("/", async (req, res) => {
+const REMINDER_DAYS = Number(process.env.REMINDER_DAYS) || 90;
+const CLOSED = ["DELIVERED", "CANCELLED"] as const;
+const isClosed = (s: string) => (CLOSED as readonly string[]).includes(s);
+const front = requireRole(...FRONT);
+const STATUS = z.enum(["PENDING", "IN_PROGRESS", "WAITING_PARTS", "QUALITY_CHECK", "READY", "DELIVERED", "CANCELLED"]);
+
+const ERRORS: Record<string, [number, string]> = {
+  JOB_NOT_FOUND: [404, "Job card not found"],
+  JOB_CLOSED: [409, "Job card is closed"],
+  PAID: [409, "Invoice already has payments"],
+  PART_NOT_FOUND: [404, "Part not found"],
+  LINE_NOT_FOUND: [404, "Part line not found"],
+  INSUFFICIENT_STOCK: [409, "Not enough stock"],
+  ALREADY_ISSUED: [409, "This part line is already issued"],
+  FORBIDDEN: [403, "Not allowed"],
+};
+
+function fail(res: Response, e: any) {
+  const hit = ERRORS[e?.message];
+  if (hit) return res.status(hit[0]).json({ error: hit[1] });
+  console.error(e);
+  return res.status(500).json({ error: "Server error" });
+}
+
+// Hide wholesale cost from roles that must not see it; hide money from mechanics and storekeepers
+function present(job: any, role: Role) {
+  const out = { ...job };
+  if (!can(STORE, role) && Array.isArray(out.parts)) {
+    out.parts = out.parts.map((p: any) => {
+      const { unitCost, ...rest } = p;
+      if (rest.part) {
+        const { costPrice, ...part } = rest.part;
+        rest.part = part;
+      }
+      return rest;
+    });
+  }
+  if (role === "MECHANIC" || role === "STOREKEEPER") delete out.invoice;
+  return out;
+}
+
+// A job the caller may touch. Mechanics only get their own jobs.
+async function ownJob(req: Request, id: string) {
+  const job = await prisma.jobCard.findFirst({ where: { id, garageId: req.user!.garageId } });
+  if (!job) return null;
+  if (req.user!.role === "MECHANIC" && job.mechanicId !== req.user!.userId) return null;
+  return job;
+}
+
+async function hasPayments(jobId: string) {
+  return (await prisma.payment.count({ where: { invoice: { jobCardId: jobId } } })) > 0;
+}
+
+router.get("/", requireRole(...FRONT, "MECHANIC"), async (req, res) => {
+  const all = req.query.all === "1";
+  const jobs = await prisma.jobCard.findMany({
+    where: {
+      garageId: req.user!.garageId,
+      ...(req.user!.role === "MECHANIC" ? { mechanicId: req.user!.userId } : {}),
+      ...(all ? {} : { status: { notIn: [...CLOSED] } }),
+    },
+    include: { vehicle: true, customer: true, mechanic: { select: { id: true, name: true } } },
+    orderBy: { openedAt: "desc" },
+    take: 200,
+  });
+  res.json(jobs);
+});
+
+router.get("/:id", requireRole(...FRONT, "MECHANIC", "STOREKEEPER"), async (req, res) => {
+  const where: any = { id: req.params.id as string, garageId: req.user!.garageId };
+  if (req.user!.role === "MECHANIC") where.mechanicId = req.user!.userId;
+  const job = await prisma.jobCard.findFirst({
+    where,
+    include: {
+      vehicle: true,
+      customer: true,
+      mechanic: { select: { id: true, name: true } },
+      tasks: true,
+      parts: { include: { part: true }, orderBy: { id: "asc" } },
+      invoice: { include: { payments: { orderBy: { paidAt: "asc" } } } },
+    },
+  });
+  if (!job) return res.status(404).json({ error: "Job card not found" });
+  res.json(present(job, req.user!.role));
+});
+
+router.post("/", front, async (req, res) => {
   const parsed = z.object({
     vehicleId: z.string(),
     complaint: z.string().optional(),
-    mileageIn: z.number().int().optional(),
+    mileageIn: z.number().int().nonnegative().optional(),
     mechanicId: z.string().optional(),
+    estimatedReady: z.string().optional(),
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
   const garageId = req.user!.garageId;
+  const est = parsed.data.estimatedReady ? new Date(parsed.data.estimatedReady) : undefined;
+  if (est && Number.isNaN(est.getTime())) return res.status(400).json({ error: "Invalid date" });
+
   const vehicle = await prisma.vehicle.findFirst({ where: { id: parsed.data.vehicleId, garageId } });
   if (!vehicle) return res.status(404).json({ error: "Vehicle not found" });
+  if (parsed.data.mechanicId) {
+    const m = await prisma.user.findFirst({ where: { id: parsed.data.mechanicId, garageId, active: true } });
+    if (!m) return res.status(400).json({ error: "Mechanic not found" });
+  }
 
   const job = await prisma.$transaction(async (tx) => {
     const last = await tx.jobCard.aggregate({ where: { garageId }, _max: { number: true } });
-    return tx.jobCard.create({
+    const j = await tx.jobCard.create({
       data: {
         garageId,
         number: (last._max.number ?? 0) + 1,
@@ -31,112 +125,262 @@ router.post("/", async (req, res) => {
         complaint: parsed.data.complaint,
         mileageIn: parsed.data.mileageIn,
         mechanicId: parsed.data.mechanicId,
+        estimatedReady: est,
       },
     });
+    if (parsed.data.mileageIn && parsed.data.mileageIn > (vehicle.mileage ?? 0)) {
+      await tx.vehicle.update({ where: { id: vehicle.id }, data: { mileage: parsed.data.mileageIn } });
+    }
+    return j;
   });
   res.status(201).json(job);
 });
 
-// Add a part to a job: deduct stock + write ledger entry atomically
-router.post("/:id/parts", async (req, res) => {
+// Advisors edit everything; mechanics may only log inspection notes and mileage on their own jobs
+router.patch("/:id", requireRole(...FRONT, "MECHANIC"), async (req, res) => {
   const parsed = z.object({
-    partId: z.string(),
-    qty: z.number().int().positive(),
+    mechanicId: z.string().nullable().optional(),
+    complaint: z.string().nullable().optional(),
+    notes: z.string().nullable().optional(),
+    mileageIn: z.number().int().nonnegative().nullable().optional(),
+    estimatedReady: z.string().nullable().optional(),
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-  const garageId = req.user!.garageId;
-  const jobId = req.params.id as string;
-  const { partId, qty } = parsed.data;
+  const job = await ownJob(req, req.params.id as string);
+  if (!job) return res.status(404).json({ error: "Job card not found" });
 
-  try {
-    const result = await prisma.$transaction(async (tx) => {
-      const job = await tx.jobCard.findFirst({ where: { id: jobId, garageId } });
-      if (!job) throw new Error("JOB_NOT_FOUND");
-      if (job.status === "DELIVERED" || job.status === "CANCELLED") throw new Error("JOB_CLOSED");
-
-      const part = await tx.part.findFirst({ where: { id: partId, garageId } });
-      if (!part) throw new Error("PART_NOT_FOUND");
-
-      // Conditional update prevents going below zero even with simultaneous requests
-      const updated = await tx.part.updateMany({
-        where: { id: partId, garageId, quantity: { gte: qty } },
-        data: { quantity: { decrement: qty } },
-      });
-      if (updated.count === 0) throw new Error("INSUFFICIENT_STOCK");
-
-      const jobPart = await tx.jobPart.create({
-        data: { jobCardId: jobId, partId, qty, unitPrice: part.sellPrice, unitCost: part.costPrice },
-      });
-      await tx.stockMovement.create({
-        data: { partId, type: "JOB_USAGE", qty: -qty, jobCardId: jobId },
-      });
-
-      const after = await tx.part.findUnique({ where: { id: partId } });
-      return { jobPart, remaining: after!.quantity, lowStock: after!.quantity <= after!.lowStockAt };
-    });
-    res.status(201).json(result);
-  } catch (e: any) {
-    const map: Record<string, [number, string]> = {
-      JOB_NOT_FOUND: [404, "Job card not found"],
-      JOB_CLOSED: [409, "Job card is closed"],
-      PART_NOT_FOUND: [404, "Part not found"],
-      INSUFFICIENT_STOCK: [409, "Not enough stock"],
-    };
-    const hit = map[e.message];
-    if (hit) return res.status(hit[0]).json({ error: hit[1] });
-    console.error(e);
-    res.status(500).json({ error: "Server error" });
+  const data: any = { ...parsed.data };
+  if (req.user!.role === "MECHANIC") {
+    delete data.mechanicId;
+    delete data.complaint;
+    delete data.estimatedReady;
   }
+  if (data.estimatedReady !== undefined) {
+    if (data.estimatedReady) {
+      data.estimatedReady = new Date(data.estimatedReady);
+      if (Number.isNaN(data.estimatedReady.getTime())) return res.status(400).json({ error: "Invalid date" });
+    } else {
+      data.estimatedReady = null;
+    }
+  }
+  if (data.mechanicId) {
+    const m = await prisma.user.findFirst({ where: { id: data.mechanicId, garageId: req.user!.garageId, active: true } });
+    if (!m) return res.status(400).json({ error: "Mechanic not found" });
+  }
+
+  const updated = await prisma.jobCard.update({ where: { id: job.id }, data });
+  if (typeof data.mileageIn === "number") {
+    await prisma.vehicle.updateMany({
+      where: { id: job.vehicleId, OR: [{ mileage: null }, { mileage: { lt: data.mileageIn } }] },
+      data: { mileage: data.mileageIn },
+    });
+  }
+  res.json(updated);
 });
 
-// Change job status (mechanics may move work forward; delivery by staff)
-router.patch("/:id/status", requireRole("OWNER", "MANAGER", "MECHANIC", "RECEPTIONIST"), async (req, res) => {
+router.patch("/:id/status", requireRole(...FRONT, "MECHANIC"), async (req, res) => {
   const parsed = z.object({
-    status: z.enum(["RECEIVED", "DIAGNOSED", "APPROVED", "IN_PROGRESS", "READY", "DELIVERED", "CANCELLED"]),
+    status: STATUS,
+    nextServiceDate: z.string().optional(),
+    nextServiceInKm: z.number().int().positive().optional(),
+    reason: z.string().min(2).optional(),
   }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid status" });
 
-  const garageId = req.user!.garageId;
-  const job = await prisma.jobCard.findFirst({ where: { id: req.params.id as string, garageId } });
+  const job = await ownJob(req, req.params.id as string);
   if (!job) return res.status(404).json({ error: "Job card not found" });
 
-  const closed = parsed.data.status === "DELIVERED";
-  const updated = await prisma.jobCard.update({
-    where: { id: job.id },
-    data: { status: parsed.data.status, closedAt: closed ? new Date() : null },
+  const { status } = parsed.data;
+  if (req.user!.role === "MECHANIC" && (isClosed(job.status) || !MECHANIC_STATUSES.includes(status))) {
+    return res.status(403).json({ error: "Mechanics can set: In progress, Waiting for parts, Quality check, Ready" });
+  }
+
+  const delivering = status === "DELIVERED" && job.status !== "DELIVERED";
+  let due: Date | undefined;
+  if (delivering && parsed.data.nextServiceDate) {
+    due = new Date(parsed.data.nextServiceDate);
+    if (Number.isNaN(due.getTime())) return res.status(400).json({ error: "Invalid next service date" });
+  }
+
+  const vehicle = await prisma.vehicle.findUnique({ where: { id: job.vehicleId } });
+  const base = job.mileageIn ?? vehicle?.mileage ?? null;
+  const nextMileage = parsed.data.nextServiceInKm && base !== null ? base + parsed.data.nextServiceInKm : undefined;
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const u = await tx.jobCard.update({
+      where: { id: job.id },
+      data: { status, closedAt: status === "DELIVERED" ? new Date() : null },
+    });
+    if (delivering) {
+      const dueDate = due ?? new Date(Date.now() + REMINDER_DAYS * 86400000);
+      const explicit = Boolean(due || nextMileage);
+      const pending = await tx.reminder.findFirst({ where: { vehicleId: job.vehicleId, status: "PENDING" } });
+      if (!pending) {
+        await tx.reminder.create({
+          data: {
+            garageId: job.garageId,
+            vehicleId: job.vehicleId,
+            reason: parsed.data.reason ?? "Routine service",
+            dueDate,
+            nextMileage,
+            channel: "TELEGRAM",
+          },
+        });
+      } else if (explicit) {
+        await tx.reminder.update({
+          where: { id: pending.id },
+          data: { dueDate, nextMileage, reason: parsed.data.reason ?? pending.reason },
+        });
+      }
+    }
+    return u;
   });
   res.json(updated);
 });
 
-// List open jobs (add ?all=1 to include delivered/cancelled)
-router.get("/", async (req, res) => {
-  const all = req.query.all === "1";
-  const jobs = await prisma.jobCard.findMany({
-    where: {
-      garageId: req.user!.garageId,
-      status: all ? undefined : { notIn: ["DELIVERED", "CANCELLED"] },
-    },
-    include: { vehicle: true, customer: true },
-    orderBy: { openedAt: "desc" },
-    take: 100,
-  });
-  res.json(jobs);
+// Labor lines
+router.post("/:id/tasks", front, async (req, res) => {
+  const parsed = z.object({ description: z.string().min(2), price: z.number().nonnegative() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+
+  const job = await ownJob(req, req.params.id as string);
+  if (!job) return res.status(404).json({ error: "Job card not found" });
+  if (isClosed(job.status)) return res.status(409).json({ error: "Job card is closed" });
+  if (await hasPayments(job.id)) return res.status(409).json({ error: "Invoice already has payments" });
+
+  const task = await prisma.jobTask.create({ data: { jobCardId: job.id, ...parsed.data } });
+  res.status(201).json(task);
 });
 
-// One job with everything on it
-router.get("/:id", async (req, res) => {
-  const job = await prisma.jobCard.findFirst({
-    where: { id: req.params.id as string, garageId: req.user!.garageId },
-    include: {
-      vehicle: true,
-      customer: true,
-      tasks: true,
-      parts: { include: { part: true } },
-      invoice: { include: { payments: { orderBy: { paidAt: "asc" } } } },
-    },
-  });
+router.delete("/:id/tasks/:taskId", front, async (req, res) => {
+  const job = await ownJob(req, req.params.id as string);
   if (!job) return res.status(404).json({ error: "Job card not found" });
-  res.json(job);
+  if (await hasPayments(job.id)) return res.status(409).json({ error: "Invoice already has payments" });
+  const r = await prisma.jobTask.deleteMany({ where: { id: req.params.taskId as string, jobCardId: job.id } });
+  if (r.count === 0) return res.status(404).json({ error: "Labor line not found" });
+  res.json({ ok: true });
 });
+
+// Parts: owner, manager and storekeeper issue immediately; everyone else sends a request
+router.post("/:id/parts", requireRole(...FRONT, "MECHANIC", "STOREKEEPER"), async (req, res) => {
+  const parsed = z.object({ partId: z.string(), qty: z.number().int().positive() }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+
+  const { userId, garageId, role } = req.user!;
+  const jobId = req.params.id as string;
+  const { partId, qty } = parsed.data;
+  const direct = can(STORE, role);
+
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const job = await tx.jobCard.findFirst({ where: { id: jobId, garageId } });
+      if (!job || (role === "MECHANIC" && job.mechanicId !== userId)) throw new Error("JOB_NOT_FOUND");
+      if (isClosed(job.status)) throw new Error("JOB_CLOSED");
+      const paid = await tx.payment.count({ where: { invoice: { jobCardId: jobId } } });
+      if (paid > 0) throw new Error("PAID");
+
+      const part = await tx.part.findFirst({ where: { id: partId, garageId } });
+      if (!part) throw new Error("PART_NOT_FOUND");
+
+      if (direct) {
+        // Conditional update: cannot go below zero even with simultaneous requests
+        const upd = await tx.part.updateMany({
+          where: { id: partId, garageId, quantity: { gte: qty } },
+          data: { quantity: { decrement: qty } },
+        });
+        if (upd.count === 0) throw new Error("INSUFFICIENT_STOCK");
+      } else if (part.quantity < qty) {
+        throw new Error("INSUFFICIENT_STOCK");
+      }
+
+      const line = await tx.jobPart.create({
+        data: {
+          jobCardId: jobId,
+          partId,
+          qty,
+          unitPrice: part.sellPrice,
+          unitCost: part.costPrice,
+          status: direct ? "ISSUED" : "REQUESTED",
+          requestedBy: userId,
+          issuedBy: direct ? userId : null,
+        },
+      });
+      if (direct) {
+        await tx.stockMovement.create({ data: { partId, type: "JOB_USAGE", qty: -qty, jobCardId: jobId, userId } });
+      }
+      const after = await tx.part.findUnique({ where: { id: partId } });
+      return { status: line.status, remaining: after!.quantity, lowStock: after!.quantity <= after!.lowStockAt };
+    });
+    res.status(201).json(result);
+  } catch (e) {
+    fail(res, e);
+  }
+});
+
+// Storekeeper approves a request: stock is deducted here, atomically
+router.post("/:id/parts/:lineId/approve", requireRole(...STORE), async (req, res) => {
+  const { userId, garageId } = req.user!;
+  const jobId = req.params.id as string;
+  const lineId = req.params.lineId as string;
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const line = await tx.jobPart.findFirst({
+        where: { id: lineId, jobCardId: jobId, jobCard: { garageId } },
+        include: { jobCard: true },
+      });
+      if (!line) throw new Error("LINE_NOT_FOUND");
+      if (line.status !== "REQUESTED") throw new Error("ALREADY_ISSUED");
+      if (isClosed(line.jobCard.status)) throw new Error("JOB_CLOSED");
+
+      const upd = await tx.part.updateMany({
+        where: { id: line.partId, garageId, quantity: { gte: line.qty } },
+        data: { quantity: { decrement: line.qty } },
+      });
+      if (upd.count === 0) throw new Error("INSUFFICIENT_STOCK");
+
+      await tx.jobPart.update({ where: { id: line.id }, data: { status: "ISSUED", issuedBy: userId } });
+      await tx.stockMovement.create({
+        data: { partId: line.partId, type: "JOB_USAGE", qty: -line.qty, jobCardId: jobId, userId, note: "Issued on approval" },
+      });
+      const after = await tx.part.findUnique({ where: { id: line.partId } });
+      return { remaining: after!.quantity, lowStock: after!.quantity <= after!.lowStockAt };
+    });
+    res.json(result);
+  } catch (e) {
+    fail(res, e);
+  }
+});
+
+// Remove a line. Requests can be cancelled by anyone involved; issued parts only by stock staff (stock goes back).
+router.delete("/:id/parts/:lineId", requireRole(...FRONT, "MECHANIC", "STOREKEEPER"), async (req, res) => {
+  const { userId, garageId, role } = req.user!;
+  const jobId = req.params.id as string;
+  try {
+    await prisma.$transaction(async (tx) => {
+      const line = await tx.jobPart.findFirst({
+        where: { id: req.params.lineId as string, jobCardId: jobId, jobCard: { garageId } },
+        include: { jobCard: true },
+      });
+      if (!line) throw new Error("LINE_NOT_FOUND");
+      if (role === "MECHANIC" && line.jobCard.mechanicId !== userId) throw new Error("LINE_NOT_FOUND");
+      if (isClosed(line.jobCard.status)) throw new Error("JOB_CLOSED");
+      const paid = await tx.payment.count({ where: { invoice: { jobCardId: jobId } } });
+      if (paid > 0) throw new Error("PAID");
+
+      if (line.status === "ISSUED") {
+        if (!can(STORE, role)) throw new Error("FORBIDDEN");
+        await tx.part.update({ where: { id: line.partId }, data: { quantity: { increment: line.qty } } });
+        await tx.stockMovement.create({
+          data: { partId: line.partId, type: "RETURN", qty: line.qty, jobCardId: jobId, userId, note: "Removed from job card" },
+        });
+      }
+      await tx.jobPart.delete({ where: { id: line.id } });
+    });
+    res.json({ ok: true });
+  } catch (e) {
+    fail(res, e);
+  }
+});
+
 export default router;

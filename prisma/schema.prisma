@@ -13,41 +13,59 @@ enum BusinessType {
   DEALERSHIP
   BOTH
 }
+
 enum Role {
   OWNER
   MANAGER
+  STOREKEEPER
   MECHANIC
   RECEPTIONIST
 }
+
+enum CustomerType {
+  INDIVIDUAL
+  CORPORATE
+}
+
 enum JobStatus {
-  RECEIVED
-  DIAGNOSED
-  APPROVED
+  PENDING
   IN_PROGRESS
+  WAITING_PARTS
+  QUALITY_CHECK
   READY
   DELIVERED
   CANCELLED
 }
+
+enum PartLineStatus {
+  REQUESTED
+  ISSUED
+}
+
 enum MovementType {
   PURCHASE
   JOB_USAGE
   ADJUSTMENT
   RETURN
 }
+
 enum Channel {
   SMS
   TELEGRAM
 }
+
 enum ReminderStatus {
   PENDING
   SENT
   FAILED
   CANCELLED
 }
+
 enum DealerStatus {
   IN_STOCK
   RECONDITIONING
   LISTED
+  RESERVED
   SOLD
 }
 
@@ -56,6 +74,9 @@ model Garage {
   name           String
   businessType   BusinessType    @default(GARAGE)
   phone          String?
+  address        String?
+  tinNumber      String?
+  vatRate        Decimal         @default(0) @db.Decimal(5, 2)
   createdAt      DateTime        @default(now())
   users          User[]
   customers      Customer[]
@@ -67,26 +88,31 @@ model Garage {
 }
 
 model User {
-  id           String    @id @default(cuid())
-  garageId     String
-  garage       Garage    @relation(fields: [garageId], references: [id])
-  name         String
-  email        String    @unique
-  passwordHash String
-  role         Role
-  active       Boolean   @default(true)
-  createdAt    DateTime  @default(now())
-  jobCards     JobCard[] @relation("AssignedMechanic")
-}
-
-model Customer {
   id             String    @id @default(cuid())
   garageId       String
   garage         Garage    @relation(fields: [garageId], references: [id])
   name           String
-  phone          String
+  email          String    @unique
+  passwordHash   String
+  role           Role
+  active         Boolean   @default(true)
   telegramChatId String?
   createdAt      DateTime  @default(now())
+  jobCards       JobCard[] @relation("AssignedMechanic")
+}
+
+model Customer {
+  id             String       @id @default(cuid())
+  garageId       String
+  garage         Garage       @relation(fields: [garageId], references: [id])
+  name           String
+  phone          String
+  phone2         String?
+  email          String?
+  address        String?
+  customerType   CustomerType @default(INDIVIDUAL)
+  telegramChatId String?
+  createdAt      DateTime     @default(now())
   vehicles       Vehicle[]
   jobCards       JobCard[]
 
@@ -104,34 +130,42 @@ model Vehicle {
   model      String?
   year       Int?
   vin        String?
+  color      String?
+  fuelType   String?
   mileage    Int?
   jobCards   JobCard[]
   reminders  Reminder[]
 
   @@unique([garageId, plate])
+  @@index([vin])
 }
 
 model JobCard {
-  id         String    @id @default(cuid())
-  garageId   String
-  garage     Garage    @relation(fields: [garageId], references: [id])
-  number     Int
-  vehicleId  String
-  vehicle    Vehicle   @relation(fields: [vehicleId], references: [id])
-  customerId String
-  customer   Customer  @relation(fields: [customerId], references: [id])
-  mechanicId String?
-  mechanic   User?     @relation("AssignedMechanic", fields: [mechanicId], references: [id])
-  status     JobStatus @default(RECEIVED)
-  complaint  String?
-  mileageIn  Int?
-  openedAt   DateTime  @default(now())
-  closedAt   DateTime?
-  tasks      JobTask[]
-  parts      JobPart[]
-  invoice    Invoice?
+  id              String         @id @default(cuid())
+  garageId        String
+  garage          Garage         @relation(fields: [garageId], references: [id])
+  number          Int
+  vehicleId       String
+  vehicle         Vehicle        @relation(fields: [vehicleId], references: [id])
+  customerId      String
+  customer        Customer       @relation(fields: [customerId], references: [id])
+  mechanicId      String?
+  mechanic        User?          @relation("AssignedMechanic", fields: [mechanicId], references: [id])
+  dealerVehicleId String?
+  dealerVehicle   DealerVehicle? @relation(fields: [dealerVehicleId], references: [id])
+  status          JobStatus      @default(PENDING)
+  complaint       String?
+  notes           String?
+  mileageIn       Int?
+  estimatedReady  DateTime?
+  openedAt        DateTime       @default(now())
+  closedAt        DateTime?
+  tasks           JobTask[]
+  parts           JobPart[]
+  invoice         Invoice?
 
   @@unique([garageId, number])
+  @@index([garageId, status])
 }
 
 model JobTask {
@@ -143,18 +177,21 @@ model JobTask {
 }
 
 model Part {
-  id          String          @id @default(cuid())
-  garageId    String
-  garage      Garage          @relation(fields: [garageId], references: [id])
-  sku         String?
-  name        String
-  unit        String          @default("pcs")
-  costPrice   Decimal         @db.Decimal(12, 2)
-  sellPrice   Decimal         @db.Decimal(12, 2)
-  quantity    Int             @default(0)
-  lowStockAt  Int             @default(5)
-  movements   StockMovement[]
-  jobParts    JobPart[]
+  id             String          @id @default(cuid())
+  garageId       String
+  garage         Garage          @relation(fields: [garageId], references: [id])
+  sku            String?
+  name           String
+  category       String?
+  compatibleWith String?
+  binLocation    String?
+  unit           String          @default("pcs")
+  costPrice      Decimal         @db.Decimal(12, 2)
+  sellPrice      Decimal         @db.Decimal(12, 2)
+  quantity       Int             @default(0)
+  lowStockAt     Int             @default(5)
+  movements      StockMovement[]
+  jobParts       JobPart[]
 
   @@unique([garageId, sku])
 }
@@ -166,25 +203,33 @@ model StockMovement {
   type      MovementType
   qty       Int
   jobCardId String?
+  userId    String?
   note      String?
   createdAt DateTime     @default(now())
 }
 
 model JobPart {
-  id        String  @id @default(cuid())
-  jobCardId String
-  jobCard   JobCard @relation(fields: [jobCardId], references: [id], onDelete: Cascade)
-  partId    String
-  part      Part    @relation(fields: [partId], references: [id])
-  qty       Int
-  unitPrice Decimal @db.Decimal(12, 2)
-  unitCost  Decimal @db.Decimal(12, 2)
+  id          String         @id @default(cuid())
+  jobCardId   String
+  jobCard     JobCard        @relation(fields: [jobCardId], references: [id], onDelete: Cascade)
+  partId      String
+  part        Part           @relation(fields: [partId], references: [id])
+  qty         Int
+  unitPrice   Decimal        @db.Decimal(12, 2)
+  unitCost    Decimal        @db.Decimal(12, 2)
+  status      PartLineStatus @default(ISSUED)
+  requestedBy String?
+  issuedBy    String?
 }
 
 model Invoice {
   id        String    @id @default(cuid())
   jobCardId String    @unique
   jobCard   JobCard   @relation(fields: [jobCardId], references: [id])
+  subtotal  Decimal   @default(0) @db.Decimal(12, 2)
+  discount  Decimal   @default(0) @db.Decimal(12, 2)
+  taxRate   Decimal   @default(0) @db.Decimal(5, 2)
+  taxAmount Decimal   @default(0) @db.Decimal(12, 2)
   total     Decimal   @db.Decimal(12, 2)
   createdAt DateTime  @default(now())
   payments  Payment[]
@@ -200,16 +245,17 @@ model Payment {
 }
 
 model Reminder {
-  id        String         @id @default(cuid())
-  garageId  String
-  garage    Garage         @relation(fields: [garageId], references: [id])
-  vehicleId String
-  vehicle   Vehicle        @relation(fields: [vehicleId], references: [id])
-  reason    String
-  dueDate   DateTime
-  channel   Channel        @default(TELEGRAM)
-  status    ReminderStatus @default(PENDING)
-  sentAt    DateTime?
+  id          String         @id @default(cuid())
+  garageId    String
+  garage      Garage         @relation(fields: [garageId], references: [id])
+  vehicleId   String
+  vehicle     Vehicle        @relation(fields: [vehicleId], references: [id])
+  reason      String
+  dueDate     DateTime
+  nextMileage Int?
+  channel     Channel        @default(TELEGRAM)
+  status      ReminderStatus @default(PENDING)
+  sentAt      DateTime?
 
   @@index([status, dueDate])
 }
@@ -223,12 +269,15 @@ model DealerVehicle {
   year            Int?
   vin             String?
   plate           String?
+  mileage         Int?
   acquisitionCost Decimal         @db.Decimal(12, 2)
+  brokerFees      Decimal         @default(0) @db.Decimal(12, 2)
   askingPrice     Decimal?        @db.Decimal(12, 2)
   salePrice       Decimal?        @db.Decimal(12, 2)
   soldAt          DateTime?
   status          DealerStatus    @default(IN_STOCK)
   expenses        DealerExpense[]
+  jobCards        JobCard[]
 }
 
 model DealerExpense {

@@ -1,7 +1,7 @@
-﻿import { Request, Response, NextFunction } from "express";
+import { Request, Response, NextFunction } from "express";
 import jwt from "jsonwebtoken";
 
-export type Role = "OWNER" | "MANAGER" | "MECHANIC" | "RECEPTIONIST";
+export type Role = "OWNER" | "MANAGER" | "STOREKEEPER" | "MECHANIC" | "RECEPTIONIST";
 export interface AuthUser { userId: string; garageId: string; role: Role }
 
 declare global {

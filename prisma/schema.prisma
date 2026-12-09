@@ -136,6 +136,9 @@ model Vehicle {
   vin        String?
   color      String?
   fuelType   String?
+  transmission   String?
+  engineCapacity String?
+  engineNumber   String?
   mileage    Int?
   jobCards   JobCard[]
   reminders  Reminder[]

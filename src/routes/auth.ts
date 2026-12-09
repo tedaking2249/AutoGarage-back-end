@@ -1,4 +1,4 @@
-﻿import { Router } from "express";
+import { Router } from "express";
 import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { prisma } from "../db";
@@ -14,7 +14,7 @@ const registerSchema = z.object({
   password: z.string().min(8),
 });
 
-// Creates a new garage and its owner account
+// Creates a new garage, its owner account and its main warehouse
 router.post("/register", async (req, res) => {
   const parsed = registerSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
@@ -29,6 +29,7 @@ router.post("/register", async (req, res) => {
       name: d.garageName,
       businessType: d.businessType,
       users: { create: { name: d.name, email: d.email, passwordHash, role: "OWNER" } },
+      warehouses: { create: { name: "Main warehouse", isDefault: true } },
     },
     include: { users: true },
   });

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { prisma } from "../db";
 import { requireAuth, requireRole, type Role } from "../middleware/auth";
 import { FRONT, STORE, MECHANIC_STATUSES, can } from "../rbac";
+import { pickWarehouse, putStock, returnWarehouse, takeStock } from "../services/inventory";
 
 const router = Router();
 router.use(requireAuth);
@@ -19,6 +20,7 @@ const ERRORS: Record<string, [number, string]> = {
   PAID: [409, "Invoice already has payments"],
   PART_NOT_FOUND: [404, "Part not found"],
   LINE_NOT_FOUND: [404, "Part line not found"],
+  WAREHOUSE_NOT_FOUND: [404, "Warehouse not found"],
   INSUFFICIENT_STOCK: [409, "Not enough stock"],
   ALREADY_ISSUED: [409, "This part line is already issued"],
   FORBIDDEN: [403, "Not allowed"],
@@ -302,7 +304,11 @@ router.delete("/:id/tasks/:taskId", front, async (req, res) => {
 
 // Parts: owner, manager and storekeeper issue immediately; everyone else sends a request
 router.post("/:id/parts", requireRole(...FRONT, "MECHANIC", "STOREKEEPER"), async (req, res) => {
-  const parsed = z.object({ partId: z.string(), qty: z.number().int().positive() }).safeParse(req.body);
+  const parsed = z.object({
+    partId: z.string(),
+    qty: z.number().int().positive(),
+    warehouseId: z.string().optional(),
+  }).safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
   const { userId, garageId, role } = req.user!;
@@ -321,13 +327,10 @@ router.post("/:id/parts", requireRole(...FRONT, "MECHANIC", "STOREKEEPER"), asyn
       const part = await tx.part.findFirst({ where: { id: partId, garageId } });
       if (!part) throw new Error("PART_NOT_FOUND");
 
+      let warehouseId: string | null = null;
       if (direct) {
-        // Conditional update: cannot go below zero even with simultaneous requests
-        const upd = await tx.part.updateMany({
-          where: { id: partId, garageId, quantity: { gte: qty } },
-          data: { quantity: { decrement: qty } },
-        });
-        if (upd.count === 0) throw new Error("INSUFFICIENT_STOCK");
+        warehouseId = await pickWarehouse(tx, garageId, partId, qty, parsed.data.warehouseId);
+        await takeStock(tx, { garageId, partId, warehouseId, qty });
       } else if (part.quantity < qty) {
         throw new Error("INSUFFICIENT_STOCK");
       }
@@ -342,10 +345,11 @@ router.post("/:id/parts", requireRole(...FRONT, "MECHANIC", "STOREKEEPER"), asyn
           status: direct ? "ISSUED" : "REQUESTED",
           requestedBy: userId,
           issuedBy: direct ? userId : null,
+          warehouseId,
         },
       });
       if (direct) {
-        await tx.stockMovement.create({ data: { partId, type: "JOB_USAGE", qty: -qty, jobCardId: jobId, userId } });
+        await tx.stockMovement.create({ data: { partId, type: "JOB_USAGE", qty: -qty, jobCardId: jobId, userId, warehouseId } });
       }
       const after = await tx.part.findUnique({ where: { id: partId } });
       return { status: line.status, remaining: after!.quantity, lowStock: after!.quantity <= after!.lowStockAt };
@@ -356,11 +360,14 @@ router.post("/:id/parts", requireRole(...FRONT, "MECHANIC", "STOREKEEPER"), asyn
   }
 });
 
-// Storekeeper approves a request: stock is deducted here, atomically
+// Storekeeper approves a request: stock is deducted here, atomically, from the chosen (or best) warehouse
 router.post("/:id/parts/:lineId/approve", requireRole(...STORE), async (req, res) => {
   const { userId, garageId } = req.user!;
   const jobId = req.params.id as string;
   const lineId = req.params.lineId as string;
+  const body = z.object({ warehouseId: z.string().optional() }).safeParse(req.body ?? {});
+  const preferred = body.success ? body.data.warehouseId : undefined;
+
   try {
     const result = await prisma.$transaction(async (tx) => {
       const line = await tx.jobPart.findFirst({
@@ -371,15 +378,12 @@ router.post("/:id/parts/:lineId/approve", requireRole(...STORE), async (req, res
       if (line.status !== "REQUESTED") throw new Error("ALREADY_ISSUED");
       if (isClosed(line.jobCard.status)) throw new Error("JOB_CLOSED");
 
-      const upd = await tx.part.updateMany({
-        where: { id: line.partId, garageId, quantity: { gte: line.qty } },
-        data: { quantity: { decrement: line.qty } },
-      });
-      if (upd.count === 0) throw new Error("INSUFFICIENT_STOCK");
+      const warehouseId = await pickWarehouse(tx, garageId, line.partId, line.qty, preferred);
+      await takeStock(tx, { garageId, partId: line.partId, warehouseId, qty: line.qty });
 
-      await tx.jobPart.update({ where: { id: line.id }, data: { status: "ISSUED", issuedBy: userId } });
+      await tx.jobPart.update({ where: { id: line.id }, data: { status: "ISSUED", issuedBy: userId, warehouseId } });
       await tx.stockMovement.create({
-        data: { partId: line.partId, type: "JOB_USAGE", qty: -line.qty, jobCardId: jobId, userId, note: "Issued on approval" },
+        data: { partId: line.partId, type: "JOB_USAGE", qty: -line.qty, jobCardId: jobId, userId, warehouseId, note: "Issued on approval" },
       });
       const after = await tx.part.findUnique({ where: { id: line.partId } });
       return { remaining: after!.quantity, lowStock: after!.quantity <= after!.lowStockAt };
@@ -408,9 +412,10 @@ router.delete("/:id/parts/:lineId", requireRole(...FRONT, "MECHANIC", "STOREKEEP
 
       if (line.status === "ISSUED") {
         if (!can(STORE, role)) throw new Error("FORBIDDEN");
-        await tx.part.update({ where: { id: line.partId }, data: { quantity: { increment: line.qty } } });
+        const wh = await returnWarehouse(tx, garageId, line.warehouseId);
+        await putStock(tx, { partId: line.partId, warehouseId: wh.id, qty: line.qty });
         await tx.stockMovement.create({
-          data: { partId: line.partId, type: "RETURN", qty: line.qty, jobCardId: jobId, userId, note: "Removed from job card" },
+          data: { partId: line.partId, type: "RETURN", qty: line.qty, jobCardId: jobId, userId, warehouseId: wh.id, note: "Removed from job card" },
         });
       }
       await tx.jobPart.delete({ where: { id: line.id } });

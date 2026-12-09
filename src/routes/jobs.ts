@@ -60,19 +60,57 @@ async function hasPayments(jobId: string) {
   return (await prisma.payment.count({ where: { invoice: { jobCardId: jobId } } })) > 0;
 }
 
+// List jobs. Filters: q (plate, customer, phone, complaint, job number), mechanicId ("none" = unassigned), from, to, all=1
 router.get("/", requireRole(...FRONT, "MECHANIC"), async (req, res) => {
-  const all = req.query.all === "1";
+  const { role, userId, garageId } = req.user!;
+  const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+  const q = str(req.query.q);
+  const mechanicId = str(req.query.mechanicId);
+  const day = (v: unknown) => (/^\d{4}-\d{2}-\d{2}$/.test(str(v)) ? new Date(`${str(v)}T00:00:00+03:00`) : null);
+  const from = day(req.query.from);
+  const toStart = day(req.query.to);
+  const to = toStart ? new Date(toStart.getTime() + 86400000) : null;
+
+  const where: any = { garageId };
+  if (role === "MECHANIC") where.mechanicId = userId;
+  else if (mechanicId) where.mechanicId = mechanicId === "none" ? null : mechanicId;
+  if (req.query.all !== "1") where.status = { notIn: [...CLOSED] };
+  if (from || to) where.openedAt = { ...(from ? { gte: from } : {}), ...(to ? { lt: to } : {}) };
+  if (q) {
+    const num = Number(q.replace("#", ""));
+    where.OR = [
+      { vehicle: { plate: { contains: q.toUpperCase().replace(/\s/g, "") } } },
+      { customer: { name: { contains: q, mode: "insensitive" } } },
+      { complaint: { contains: q, mode: "insensitive" } },
+      ...(role === "MECHANIC" ? [] : [{ customer: { phone: { contains: q } } }]),
+      ...(Number.isInteger(num) && num > 0 ? [{ number: num }] : []),
+    ];
+  }
+
   const jobs = await prisma.jobCard.findMany({
-    where: {
-      garageId: req.user!.garageId,
-      ...(req.user!.role === "MECHANIC" ? { mechanicId: req.user!.userId } : {}),
-      ...(all ? {} : { status: { notIn: [...CLOSED] } }),
+    where,
+    include: {
+      vehicle: true,
+      customer: true,
+      mechanic: { select: { id: true, name: true } },
+      invoice: { select: { total: true, payments: { select: { amount: true } } } },
+      _count: { select: { parts: { where: { status: "REQUESTED" } } } },
     },
-    include: { vehicle: true, customer: true, mechanic: { select: { id: true, name: true } } },
     orderBy: { openedAt: "desc" },
-    take: 200,
+    take: 300,
   });
-  res.json(jobs);
+
+  res.json(
+    jobs.map(({ invoice, _count, ...j }) => {
+      const out: any = { ...j, pendingParts: _count.parts };
+      if (role !== "MECHANIC") {
+        const paid = invoice ? invoice.payments.reduce((s, p) => s + Number(p.amount), 0) : 0;
+        out.invoiced = Boolean(invoice);
+        out.balance = invoice ? Number(invoice.total) - paid : 0;
+      }
+      return out;
+    })
+  );
 });
 
 router.get("/:id", requireRole(...FRONT, "MECHANIC", "STOREKEEPER"), async (req, res) => {
